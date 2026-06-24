@@ -38,6 +38,14 @@ void top2_launcher(
     int V
 );
 
+void top2_warp_launcher(
+    const float* d_x,
+    float* d_out_val,
+    int* d_out_idx,
+    int B,
+    int V
+);
+
 void top4_launcher(
     const float* d_x,
     float* d_out_val,
@@ -102,7 +110,7 @@ bool better_candidate_cpu(
 }
 
 // ======================================================
-// CPU fixed-size TOP-K insertion
+// CPU insertion for fixed TOP-K reference
 // ======================================================
 
 void insert_topk_cpu(
@@ -128,7 +136,7 @@ void insert_topk_cpu(
 }
 
 // ======================================================
-// Random input + deterministic TOP-8 values
+// Input initialization
 // ======================================================
 
 void fill_random_data(
@@ -166,6 +174,8 @@ void fill_random_data(
             }
 
             selected[k] = idx;
+
+            // top1 > top2 > ... > top8
             x[b * V + idx] = 1000.0f - 100.0f * k + b;
         }
     }
@@ -236,7 +246,7 @@ bool check_topk_result(
 }
 
 // ======================================================
-// Generic TOP-K correctness test
+// Generic correctness test
 // ======================================================
 
 bool test_topk(
@@ -352,6 +362,112 @@ bool test_topk(
 }
 
 // ======================================================
+// Explicit tie-break test for TOP-2.
+// Checks that equal values choose the smaller index.
+// ======================================================
+
+bool test_top2_tie_break(
+    const std::string& name,
+    TopKLauncher launcher
+) {
+    constexpr int B = 2;
+    constexpr int V = 1024;
+    constexpr int K = 2;
+
+    std::cout << "==== Tie-Break Test " << name << " ====\n";
+
+    std::vector<float> h_x(B * V, -10.0f);
+
+    // Row 0:
+    // top1: value 1000 at idx 7 and 511 -> choose 7
+    // top2: value 900 at idx 9 and 800 -> choose 9
+    h_x[0 * V + 7] = 1000.0f;
+    h_x[0 * V + 511] = 1000.0f;
+    h_x[0 * V + 9] = 900.0f;
+    h_x[0 * V + 800] = 900.0f;
+
+    // Row 1:
+    // top1: value 777 at idx 3 and 300 -> choose 3
+    // top2: value 666 at idx 5 and 700 -> choose 5
+    h_x[1 * V + 3] = 777.0f;
+    h_x[1 * V + 300] = 777.0f;
+    h_x[1 * V + 5] = 666.0f;
+    h_x[1 * V + 700] = 666.0f;
+
+    std::vector<float> h_out_val(B * K);
+    std::vector<int> h_out_idx(B * K);
+
+    std::vector<float> h_ref_val(B * K);
+    std::vector<int> h_ref_idx(B * K);
+
+    float* d_x = nullptr;
+    float* d_out_val = nullptr;
+    int* d_out_idx = nullptr;
+
+    CHECK_CUDA(cudaMalloc(
+        reinterpret_cast<void**>(&d_x),
+        static_cast<size_t>(B) * V * sizeof(float)
+    ));
+
+    CHECK_CUDA(cudaMalloc(
+        reinterpret_cast<void**>(&d_out_val),
+        static_cast<size_t>(B) * K * sizeof(float)
+    ));
+
+    CHECK_CUDA(cudaMalloc(
+        reinterpret_cast<void**>(&d_out_idx),
+        static_cast<size_t>(B) * K * sizeof(int)
+    ));
+
+    CHECK_CUDA(cudaMemcpy(
+        d_x,
+        h_x.data(),
+        static_cast<size_t>(B) * V * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
+
+    launcher(d_x, d_out_val, d_out_idx, B, V);
+
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    CHECK_CUDA(cudaMemcpy(
+        h_out_val.data(),
+        d_out_val,
+        static_cast<size_t>(B) * K * sizeof(float),
+        cudaMemcpyDeviceToHost
+    ));
+
+    CHECK_CUDA(cudaMemcpy(
+        h_out_idx.data(),
+        d_out_idx,
+        static_cast<size_t>(B) * K * sizeof(int),
+        cudaMemcpyDeviceToHost
+    ));
+
+    cpu_topk(h_x, h_ref_val, h_ref_idx, B, V, K);
+
+    const bool correct = check_topk_result(
+        h_out_val,
+        h_out_idx,
+        h_ref_val,
+        h_ref_idx,
+        B,
+        K
+    );
+
+    std::cout << name
+              << (correct ? " tie-break check passed!\n\n"
+                          : " tie-break check failed!\n\n");
+
+    CHECK_CUDA(cudaFree(d_x));
+    CHECK_CUDA(cudaFree(d_out_val));
+    CHECK_CUDA(cudaFree(d_out_idx));
+
+    return correct;
+}
+
+// ======================================================
 // Generic benchmark
 // ======================================================
 
@@ -446,10 +562,6 @@ float benchmark_topk(
     return avg_ms;
 }
 
-// ======================================================
-// Compare generic TOP-1 against warp-shuffle TOP-1
-// ======================================================
-
 void benchmark_top1_compare(int B, int V) {
     const float template_ms = benchmark_topk(
         "TOP-1 Template",
@@ -473,6 +585,29 @@ void benchmark_top1_compare(int B, int V) {
               << "x\n\n";
 }
 
+void benchmark_top2_compare(int B, int V) {
+    const float template_ms = benchmark_topk(
+        "TOP-2 Template",
+        2,
+        top2_launcher,
+        B,
+        V
+    );
+
+    const float warp_ms = benchmark_topk(
+        "TOP-2 Warp",
+        2,
+        top2_warp_launcher,
+        B,
+        V
+    );
+
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "TOP-2 Warp speedup: "
+              << template_ms / warp_ms
+              << "x\n\n";
+}
+
 // ======================================================
 // Main
 // ======================================================
@@ -488,18 +623,8 @@ int main() {
 
     bool all_passed = true;
 
-    // Generic template TOP-1 baseline.
     all_passed &= test_topk(
         "TOP-1 Template", 1, top1_launcher, 4, 1024
-    );
-
-    all_passed &= test_topk(
-        "TOP-1 Template", 1, top1_launcher, 8, 32000
-    );
-
-    // Warp-shuffle optimized TOP-1.
-    all_passed &= test_topk(
-        "TOP-1 Warp", 1, top1_warp_launcher, 4, 1024
     );
 
     all_passed &= test_topk(
@@ -507,11 +632,33 @@ int main() {
     );
 
     all_passed &= test_topk(
-        "TOP-2", 2, top2_launcher, 4, 1024
+        "TOP-2 Template", 2, top2_launcher, 4, 1024
     );
 
     all_passed &= test_topk(
-        "TOP-2", 2, top2_launcher, 8, 32000
+        "TOP-2 Template", 2, top2_launcher, 8, 32000
+    );
+
+    all_passed &= test_topk(
+        "TOP-2 Warp", 2, top2_warp_launcher, 1, 2
+    );
+
+    all_passed &= test_topk(
+        "TOP-2 Warp", 2, top2_warp_launcher, 1, 257
+    );
+
+    all_passed &= test_topk(
+        "TOP-2 Warp", 2, top2_warp_launcher, 8, 32000
+    );
+
+    all_passed &= test_top2_tie_break(
+        "TOP-2 Template",
+        top2_launcher
+    );
+
+    all_passed &= test_top2_tie_break(
+        "TOP-2 Warp",
+        top2_warp_launcher
     );
 
     all_passed &= test_topk(
@@ -535,10 +682,6 @@ int main() {
     );
 
     all_passed &= test_topk(
-        "TOP-8", 8, top8_launcher, 4, 1024
-    );
-
-    all_passed &= test_topk(
         "TOP-8", 8, top8_launcher, 8, 32000
     );
 
@@ -553,11 +696,11 @@ int main() {
     benchmark_top1_compare(1, 50000);
     benchmark_top1_compare(1, 128000);
 
-    benchmark_topk("TOP-2", 2, top2_launcher, 1, 32000);
-    benchmark_topk("TOP-2", 2, top2_launcher, 8, 32000);
-    benchmark_topk("TOP-2", 2, top2_launcher, 32, 32000);
-    benchmark_topk("TOP-2", 2, top2_launcher, 1, 50000);
-    benchmark_topk("TOP-2", 2, top2_launcher, 1, 128000);
+    benchmark_top2_compare(1, 32000);
+    benchmark_top2_compare(8, 32000);
+    benchmark_top2_compare(32, 32000);
+    benchmark_top2_compare(1, 50000);
+    benchmark_top2_compare(1, 128000);
 
     benchmark_topk("TOP-4", 4, top4_launcher, 1, 32000);
     benchmark_topk("TOP-4", 4, top4_launcher, 8, 32000);

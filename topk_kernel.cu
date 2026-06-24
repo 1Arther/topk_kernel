@@ -9,7 +9,7 @@ constexpr int kWarpsPerBlock = kThreadsPerBlock / kWarpSize;
 // ======================================================
 // Candidate comparison:
 // 1. Larger value wins.
-// 2. For equal values, smaller index wins.
+// 2. Equal values: smaller index wins.
 // 3. idx == -1 means invalid placeholder.
 // ======================================================
 
@@ -35,7 +35,7 @@ __device__ __forceinline__ bool better_candidate(
 }
 
 // ======================================================
-// Insert one candidate into sorted fixed-size TOP-K.
+// Generic insertion into sorted fixed-size TOP-K.
 // vals[0] >= vals[1] >= ... >= vals[K - 1]
 // ======================================================
 
@@ -63,8 +63,32 @@ __device__ __forceinline__ void insert_topk(
 }
 
 // ======================================================
-// Generic fixed small-K kernel.
-// One block handles one row.
+// Dedicated TOP-2 insertion.
+// top1 >= top2
+// ======================================================
+
+__device__ __forceinline__ void insert_top2(
+    float value,
+    int index,
+    float& top1_val,
+    int& top1_idx,
+    float& top2_val,
+    int& top2_idx
+) {
+    if (better_candidate(value, index, top1_val, top1_idx)) {
+        top2_val = top1_val;
+        top2_idx = top1_idx;
+
+        top1_val = value;
+        top1_idx = index;
+    } else if (better_candidate(value, index, top2_val, top2_idx)) {
+        top2_val = value;
+        top2_idx = index;
+    }
+}
+
+// ======================================================
+// Generic fixed small-K TOP-K kernel.
 // ======================================================
 
 template <int K>
@@ -97,7 +121,6 @@ __global__ void topk_fixed_kernel(
         insert_topk<K>(row_x[i], i, local_vals, local_idxs);
     }
 
-    // Shared memory:
     // | float s_val[blockDim.x * K] |
     // | int   s_idx[blockDim.x * K] |
     extern __shared__ unsigned char smem[];
@@ -158,10 +181,6 @@ __global__ void topk_fixed_kernel(
     }
 }
 
-// ======================================================
-// Generic host launcher.
-// ======================================================
-
 template <int K>
 void launch_topk_fixed(
     const float* d_x,
@@ -170,13 +189,11 @@ void launch_topk_fixed(
     int B,
     int V
 ) {
-    const int blocks = B;
-
     const size_t smem_size =
         static_cast<size_t>(kThreadsPerBlock) * K * sizeof(float) +
         static_cast<size_t>(kThreadsPerBlock) * K * sizeof(int);
 
-    topk_fixed_kernel<K><<<blocks, kThreadsPerBlock, smem_size>>>(
+    topk_fixed_kernel<K><<<B, kThreadsPerBlock, smem_size>>>(
         d_x,
         d_out_val,
         d_out_idx,
@@ -187,39 +204,106 @@ void launch_topk_fixed(
 
 // ======================================================
 // Warp-level TOP-1 reduction.
-//
-// First: each warp reduces its 32 thread-local maxima
-//        using __shfl_down_sync.
-//
-// Then: lane 0 of each warp writes one candidate to
-//       shared memory. Warp 0 reduces those 8 candidates.
+// WIDTH must be 32 or 8 in this project.
 // ======================================================
-//warp-reduce
+
+template <int WIDTH>
 __device__ __forceinline__ void warp_reduce_top1(
     float& value,
     int& index
 ) {
+    static_assert(
+        WIDTH > 0 &&
+        WIDTH <= kWarpSize &&
+        (WIDTH & (WIDTH - 1)) == 0,
+        "WIDTH must be a power of two no larger than 32"
+    );
+
     constexpr unsigned int full_mask = 0xffffffff;
+    const int lane = threadIdx.x & (kWarpSize - 1);
 
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        const float other_value =
+    for (int offset = WIDTH / 2; offset > 0; offset >>= 1) {
+        const float other_val =
             __shfl_down_sync(full_mask, value, offset);
 
-        const int other_index =
+        const int other_idx =
             __shfl_down_sync(full_mask, index, offset);
 
-        if (better_candidate(
-                other_value,
-                other_index,
-                value,
-                index
-            )) {
-            value = other_value;
-            index = other_index;
+        if (lane < offset &&
+            better_candidate(other_val, other_idx, value, index)) {
+            value = other_val;
+            index = other_idx;
         }
     }
 }
+
+// ======================================================
+// Warp-level TOP-2 reduction.
+//
+// Every lane holds a local sorted pair:
+//   top1_val >= top2_val
+//
+// At each shuffle step, a lane receives the other lane's
+// two candidates and inserts both into its own TOP-2.
+// ======================================================
+
+template <int WIDTH>
+__device__ __forceinline__ void warp_reduce_top2(
+    float& top1_val,
+    int& top1_idx,
+    float& top2_val,
+    int& top2_idx
+) {
+    static_assert(
+        WIDTH > 0 &&
+        WIDTH <= kWarpSize &&
+        (WIDTH & (WIDTH - 1)) == 0,
+        "WIDTH must be a power of two no larger than 32"
+    );
+
+    constexpr unsigned int full_mask = 0xffffffff;
+    const int lane = threadIdx.x & (kWarpSize - 1);
+
+#pragma unroll
+    for (int offset = WIDTH / 2; offset > 0; offset >>= 1) {
+        const float other_top1_val =
+            __shfl_down_sync(full_mask, top1_val, offset);
+
+        const int other_top1_idx =
+            __shfl_down_sync(full_mask, top1_idx, offset);
+
+        const float other_top2_val =
+            __shfl_down_sync(full_mask, top2_val, offset);
+
+        const int other_top2_idx =
+            __shfl_down_sync(full_mask, top2_idx, offset);
+
+        if (lane < offset) {
+            insert_top2(
+                other_top1_val,
+                other_top1_idx,
+                top1_val,
+                top1_idx,
+                top2_val,
+                top2_idx
+            );
+
+            insert_top2(
+                other_top2_val,
+                other_top2_idx,
+                top1_val,
+                top1_idx,
+                top2_val,
+                top2_idx
+            );
+        }
+    }
+}
+
+// ======================================================
+// Warp-optimized TOP-1.
+// ======================================================
 
 __global__ void top1_warp_kernel(
     const float* __restrict__ x,
@@ -241,22 +325,17 @@ __global__ void top1_warp_kernel(
     int local_idx = -1;
 
     for (int i = tid; i < V; i += blockDim.x) {
-        const float value = row_x[i];
-
-        if (better_candidate(value, i, local_max, local_idx)) {
-            local_max = value;
+        if (better_candidate(row_x[i], i, local_max, local_idx)) {
+            local_max = row_x[i];
             local_idx = i;
         }
     }
 
-    // First-stage reduction inside each warp.
-    warp_reduce_top1(local_max, local_idx);
+    warp_reduce_top1<kWarpSize>(local_max, local_idx);
 
-    const int lane = tid % kWarpSize;
+    const int lane = tid & (kWarpSize - 1);
     const int warp_id = tid / kWarpSize;
 
-    // Only eight values and eight indices are needed:
-    // one result from each warp.
     __shared__ float warp_vals[kWarpsPerBlock];
     __shared__ int warp_idxs[kWarpsPerBlock];
 
@@ -267,7 +346,6 @@ __global__ void top1_warp_kernel(
 
     __syncthreads();
 
-    // Warp 0 reduces the results from all warps.
     if (warp_id == 0) {
         float block_max = -FLT_MAX;
         int block_idx = -1;
@@ -277,7 +355,7 @@ __global__ void top1_warp_kernel(
             block_idx = warp_idxs[lane];
         }
 
-        warp_reduce_top1(block_max, block_idx);
+        warp_reduce_top1<kWarpsPerBlock>(block_max, block_idx);
 
         if (lane == 0) {
             out_val[row] = block_max;
@@ -287,10 +365,106 @@ __global__ void top1_warp_kernel(
 }
 
 // ======================================================
+// Warp-optimized TOP-2.
+// ======================================================
+
+__global__ void top2_warp_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ out_val,
+    int* __restrict__ out_idx,
+    int B,
+    int V
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    if (row >= B) {
+        return;
+    }
+
+    const float* row_x = x + row * V;
+
+    // Thread-local TOP-2, normally held in registers.
+    float local_top1_val = -FLT_MAX;
+    float local_top2_val = -FLT_MAX;
+    int local_top1_idx = -1;
+    int local_top2_idx = -1;
+
+    for (int i = tid; i < V; i += blockDim.x) {
+        insert_top2(
+            row_x[i],
+            i,
+            local_top1_val,
+            local_top1_idx,
+            local_top2_val,
+            local_top2_idx
+        );
+    }
+
+    // First stage: each warp reduces 32 local TOP-2 lists.
+    warp_reduce_top2<kWarpSize>(
+        local_top1_val,
+        local_top1_idx,
+        local_top2_val,
+        local_top2_idx
+    );
+
+    const int lane = tid & (kWarpSize - 1);
+    const int warp_id = tid / kWarpSize;
+
+    // Each warp contributes exactly one TOP-2 list.
+    __shared__ float warp_top1_vals[kWarpsPerBlock];
+    __shared__ int warp_top1_idxs[kWarpsPerBlock];
+
+    __shared__ float warp_top2_vals[kWarpsPerBlock];
+    __shared__ int warp_top2_idxs[kWarpsPerBlock];
+
+    if (lane == 0) {
+        warp_top1_vals[warp_id] = local_top1_val;
+        warp_top1_idxs[warp_id] = local_top1_idx;
+
+        warp_top2_vals[warp_id] = local_top2_val;
+        warp_top2_idxs[warp_id] = local_top2_idx;
+    }
+
+    __syncthreads();
+
+    // Second stage: warp 0 merges the 8 warp-level TOP-2 lists.
+    if (warp_id == 0) {
+        float block_top1_val = -FLT_MAX;
+        float block_top2_val = -FLT_MAX;
+        int block_top1_idx = -1;
+        int block_top2_idx = -1;
+
+        if (lane < kWarpsPerBlock) {
+            block_top1_val = warp_top1_vals[lane];
+            block_top1_idx = warp_top1_idxs[lane];
+
+            block_top2_val = warp_top2_vals[lane];
+            block_top2_idx = warp_top2_idxs[lane];
+        }
+
+        warp_reduce_top2<kWarpsPerBlock>(
+            block_top1_val,
+            block_top1_idx,
+            block_top2_val,
+            block_top2_idx
+        );
+
+        if (lane == 0) {
+            out_val[row * 2] = block_top1_val;
+            out_idx[row * 2] = block_top1_idx;
+
+            out_val[row * 2 + 1] = block_top2_val;
+            out_idx[row * 2 + 1] = block_top2_idx;
+        }
+    }
+}
+
+// ======================================================
 // Public launchers.
 // ======================================================
 
-// Generic template baseline.
 void top1_launcher(
     const float* d_x,
     float* d_out_val,
@@ -307,7 +481,6 @@ void top1_launcher(
     );
 }
 
-// Specialized warp-shuffle TOP-1.
 void top1_warp_launcher(
     const float* d_x,
     float* d_out_val,
@@ -332,6 +505,22 @@ void top2_launcher(
     int V
 ) {
     launch_topk_fixed<2>(
+        d_x,
+        d_out_val,
+        d_out_idx,
+        B,
+        V
+    );
+}
+
+void top2_warp_launcher(
+    const float* d_x,
+    float* d_out_val,
+    int* d_out_idx,
+    int B,
+    int V
+) {
+    top2_warp_kernel<<<B, kThreadsPerBlock>>>(
         d_x,
         d_out_val,
         d_out_idx,
