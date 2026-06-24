@@ -66,6 +66,14 @@ void top8_launcher(
     int V
 );
 
+void top8_warp_launcher(
+    const float* d_x,
+    float* d_out_val,
+    int* d_out_idx,
+    int B,
+    int V
+);
+
 using TopKLauncher = void (*)(
     const float*,
     float*,
@@ -428,18 +436,10 @@ bool test_top2_tie_break(
 
     std::vector<float> h_x(B * V, -10.0f);
 
-    // Row 0:
-    // top1: 1000 at idx 7
-    // top2: 900 at idx 9 and idx 800
-    // tie-break should choose idx 9.
     h_x[0 * V + 7] = 1000.0f;
     h_x[0 * V + 9] = 900.0f;
     h_x[0 * V + 800] = 900.0f;
 
-    // Row 1:
-    // top1: 777 at idx 3
-    // top2: 666 at idx 5 and idx 700
-    // tie-break should choose idx 5.
     h_x[1 * V + 3] = 777.0f;
     h_x[1 * V + 5] = 666.0f;
     h_x[1 * V + 700] = 666.0f;
@@ -497,6 +497,62 @@ bool test_top4_tie_break(
         511,
         9,
         800
+    };
+
+    return run_explicit_test(
+        name,
+        h_x,
+        h_ref_val,
+        h_ref_idx,
+        B,
+        V,
+        K,
+        launcher
+    );
+}
+
+bool test_top8_tie_break(
+    const std::string& name,
+    TopKLauncher launcher
+) {
+    constexpr int B = 1;
+    constexpr int V = 1024;
+    constexpr int K = 8;
+
+    std::vector<float> h_x(B * V, -10.0f);
+
+    h_x[7] = 1000.0f;
+    h_x[511] = 1000.0f;
+
+    h_x[9] = 900.0f;
+    h_x[800] = 900.0f;
+
+    h_x[11] = 800.0f;
+    h_x[700] = 800.0f;
+
+    h_x[13] = 700.0f;
+    h_x[600] = 700.0f;
+
+    const std::vector<float> h_ref_val = {
+        1000.0f,
+        1000.0f,
+        900.0f,
+        900.0f,
+        800.0f,
+        800.0f,
+        700.0f,
+        700.0f
+    };
+
+    const std::vector<int> h_ref_idx = {
+        7,
+        511,
+        9,
+        800,
+        11,
+        700,
+        13,
+        600
     };
 
     return run_explicit_test(
@@ -647,6 +703,21 @@ void benchmark_top4_compare(int B, int V) {
               << "x\n\n";
 }
 
+void benchmark_top8_compare(int B, int V) {
+    const float template_ms = benchmark_topk(
+        "TOP-8 Template", 8, top8_launcher, B, V
+    );
+
+    const float warp_ms = benchmark_topk(
+        "TOP-8 Warp", 8, top8_warp_launcher, B, V
+    );
+
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "TOP-8 Warp speedup: "
+              << template_ms / warp_ms
+              << "x\n\n";
+}
+
 int main() {
     CHECK_CUDA(cudaSetDevice(0));
 
@@ -719,15 +790,31 @@ int main() {
     );
 
     all_passed &= test_topk(
-        "TOP-8", 8, top8_launcher, 1, 8
+        "TOP-8 Template", 8, top8_launcher, 1, 8
     );
 
     all_passed &= test_topk(
-        "TOP-8", 8, top8_launcher, 1, 257
+        "TOP-8 Template", 8, top8_launcher, 1, 257
     );
 
     all_passed &= test_topk(
-        "TOP-8", 8, top8_launcher, 8, 32000
+        "TOP-8 Warp", 8, top8_warp_launcher, 1, 8
+    );
+
+    all_passed &= test_topk(
+        "TOP-8 Warp", 8, top8_warp_launcher, 1, 257
+    );
+
+    all_passed &= test_topk(
+        "TOP-8 Warp", 8, top8_warp_launcher, 8, 32000
+    );
+
+    all_passed &= test_top8_tie_break(
+        "TOP-8 Template", top8_launcher
+    );
+
+    all_passed &= test_top8_tie_break(
+        "TOP-8 Warp", top8_warp_launcher
     );
 
     if (!all_passed) {
@@ -753,11 +840,11 @@ int main() {
     benchmark_top4_compare(1, 50000);
     benchmark_top4_compare(1, 128000);
 
-    benchmark_topk("TOP-8", 8, top8_launcher, 1, 32000);
-    benchmark_topk("TOP-8", 8, top8_launcher, 8, 32000);
-    benchmark_topk("TOP-8", 8, top8_launcher, 32, 32000);
-    benchmark_topk("TOP-8", 8, top8_launcher, 1, 50000);
-    benchmark_topk("TOP-8", 8, top8_launcher, 1, 128000);
+    benchmark_top8_compare(1, 32000);
+    benchmark_top8_compare(8, 32000);
+    benchmark_top8_compare(32, 32000);
+    benchmark_top8_compare(1, 50000);
+    benchmark_top8_compare(1, 128000);
 
     return EXIT_SUCCESS;
 }

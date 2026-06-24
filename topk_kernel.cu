@@ -169,7 +169,6 @@ __global__ void topk_fixed_kernel(
         insert_topk<K>(row_x[i], i, local_vals, local_idxs);
     }
 
-    // Shared-memory layout:
     // | float s_val[blockDim.x * K] |
     // | int   s_idx[blockDim.x * K] |
     extern __shared__ unsigned char smem[];
@@ -453,6 +452,113 @@ __device__ __forceinline__ void warp_reduce_top4(
     }
 }
 
+__device__ __forceinline__ void merge_top8_lists(
+    const float lhs_vals[8],
+    const int lhs_idxs[8],
+    const float rhs_vals[8],
+    const int rhs_idxs[8],
+    float out_vals[8],
+    int out_idxs[8]
+) {
+    int lhs_pos = 0;
+    int rhs_pos = 0;
+
+#pragma unroll
+    for (int out_pos = 0; out_pos < 8; ++out_pos) {
+        bool take_lhs = false;
+
+        if (lhs_pos >= 8) {
+            take_lhs = false;
+        } else if (rhs_pos >= 8) {
+            take_lhs = true;
+        } else {
+            take_lhs = better_candidate(
+                lhs_vals[lhs_pos],
+                lhs_idxs[lhs_pos],
+                rhs_vals[rhs_pos],
+                rhs_idxs[rhs_pos]
+            );
+        }
+
+        if (take_lhs) {
+            out_vals[out_pos] = lhs_vals[lhs_pos];
+            out_idxs[out_pos] = lhs_idxs[lhs_pos];
+            ++lhs_pos;
+        } else {
+            out_vals[out_pos] = rhs_vals[rhs_pos];
+            out_idxs[out_pos] = rhs_idxs[rhs_pos];
+            ++rhs_pos;
+        }
+    }
+}
+
+template <int WIDTH>
+__device__ __forceinline__ void warp_reduce_top8(
+    float vals[8],
+    int idxs[8]
+) {
+    static_assert(
+        WIDTH > 0 &&
+        WIDTH <= kWarpSize &&
+        (WIDTH & (WIDTH - 1)) == 0,
+        "WIDTH must be a power of two no larger than 32"
+    );
+
+    constexpr unsigned int full_mask = 0xffffffff;
+    constexpr unsigned int active_mask =
+        (WIDTH == 32) ? full_mask : ((1u << WIDTH) - 1u);
+
+    const int lane = threadIdx.x & (kWarpSize - 1);
+
+    // WIDTH=8 时，只有 lane 0~7 参加最终的 8-way merge。
+    if (lane >= WIDTH) {
+        return;
+    }
+
+#pragma unroll
+    for (int offset = WIDTH / 2; offset > 0; offset >>= 1) {
+        float other_vals[8];
+        int other_idxs[8];
+
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            other_vals[k] = __shfl_down_sync(
+                active_mask,
+                vals[k],
+                offset,
+                WIDTH
+            );
+
+            other_idxs[k] = __shfl_down_sync(
+                active_mask,
+                idxs[k],
+                offset,
+                WIDTH
+            );
+        }
+
+        if (lane < offset) {
+            float merged_vals[8];
+            int merged_idxs[8];
+
+            merge_top8_lists(
+                vals,
+                idxs,
+                other_vals,
+                other_idxs,
+                merged_vals,
+                merged_idxs
+            );
+
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                vals[k] = merged_vals[k];
+                idxs[k] = merged_idxs[k];
+            }
+        }
+    }
+}
+
 // ======================================================
 // Warp-optimized TOP-1.
 // ======================================================
@@ -599,6 +705,7 @@ __global__ void top2_warp_kernel(
         if (lane == 0) {
             out_val[row * 2] = block_top1_val;
             out_idx[row * 2] = block_top1_idx;
+
             out_val[row * 2 + 1] = block_top2_val;
             out_idx[row * 2 + 1] = block_top2_idx;
         }
@@ -742,6 +849,99 @@ __global__ void top4_warp_kernel(
 }
 
 // ======================================================
+// Warp-optimized TOP-8.
+// ======================================================
+
+__global__ void top8_warp_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ out_val,
+    int* __restrict__ out_idx,
+    int B,
+    int V
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    if (row >= B) {
+        return;
+    }
+
+    const float* row_x = x + row * V;
+
+    float local_vals[8];
+    int local_idxs[8];
+
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        local_vals[k] = -FLT_MAX;
+        local_idxs[k] = -1;
+    }
+
+    for (int i = tid; i < V; i += blockDim.x) {
+        insert_topk<8>(
+            row_x[i],
+            i,
+            local_vals,
+            local_idxs
+        );
+    }
+
+    warp_reduce_top8<kWarpSize>(
+        local_vals,
+        local_idxs
+    );
+
+    const int lane = tid & (kWarpSize - 1);
+    const int warp_id = tid / kWarpSize;
+
+    // Layout [rank][warp_id], so final warp reads contiguous addresses.
+    __shared__ float warp_vals[8][kWarpsPerBlock];
+    __shared__ int warp_idxs[8][kWarpsPerBlock];
+
+    if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            warp_vals[k][warp_id] = local_vals[k];
+            warp_idxs[k][warp_id] = local_idxs[k];
+        }
+    }
+
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float block_vals[8];
+        int block_idxs[8];
+
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            block_vals[k] = -FLT_MAX;
+            block_idxs[k] = -1;
+        }
+
+        if (lane < kWarpsPerBlock) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                block_vals[k] = warp_vals[k][lane];
+                block_idxs[k] = warp_idxs[k][lane];
+            }
+        }
+
+        warp_reduce_top8<kWarpsPerBlock>(
+            block_vals,
+            block_idxs
+        );
+
+        if (lane == 0) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                out_val[row * 8 + k] = block_vals[k];
+                out_idx[row * 8 + k] = block_idxs[k];
+            }
+        }
+    }
+}
+
+// ======================================================
 // Public launchers.
 // ======================================================
 
@@ -849,6 +1049,22 @@ void top8_launcher(
     int V
 ) {
     launch_topk_fixed<8>(
+        d_x,
+        d_out_val,
+        d_out_idx,
+        B,
+        V
+    );
+}
+
+void top8_warp_launcher(
+    const float* d_x,
+    float* d_out_val,
+    int* d_out_idx,
+    int B,
+    int V
+) {
+    top8_warp_kernel<<<B, kThreadsPerBlock>>>(
         d_x,
         d_out_val,
         d_out_idx,
