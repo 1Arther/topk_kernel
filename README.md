@@ -1,182 +1,265 @@
-# CUDA TOP-K Kernel
+# CUDA Fixed Small-K Top-K Kernel
 
-基于 CUDA 实现的行级固定小 K Top-K 算子。
+基于 C++ / CUDA 实现的固定小 K 行级 Top-K 算子，支持 `TOP-1 / TOP-2 / TOP-4 / TOP-8`，面向 LLM 推理中 logits 候选筛选等场景。
 
-输入为 `float32` 矩阵：
+输入矩阵：
 
 ```text
 x[B, V]
+```
 
-对每一行独立选出最大的 K 个元素及其索引：
+输出每一行前 K 个最大值及其索引：
 
+```text
 out_val[B, K]
 out_idx[B, K]
+```
 
-适用于 LLM 推理阶段的 logits Top-K 筛选、候选 token 过滤等场景。
+---
 
-功能
-固定小 K 模板实现：TOP-1、TOP-2、TOP-4、TOP-8
-Warp 专用优化：TOP-1 Warp、TOP-2 Warp、TOP-4 Warp、TOP-8 Warp
-CPU Reference 正确性校验
-稳定 tie-break：
-value 更大者优先
-value 相同时，index 更小者优先
-CUDA Event benchmark
-覆盖边界场景：
-V = K
-V 不能整除 block size，例如 V = 257
-LLM-like vocabulary size：V = 32000 / 50000 / 128000
-项目结构
+## 特性
+
+* 支持固定小 K：`1 / 2 / 4 / 8`
+* 支持 Template baseline 与 Warp 优化版本
+* 稳定排序语义：
+
+  1. value 更大者优先
+  2. value 相同时，index 更小者优先
+* 覆盖边界输入：
+
+  * `V = K`
+  * `V = 257`，不能整除 block size
+  * `V = 32000 / 50000 / 128000`
+* 内置 CPU Reference、随机正确性测试、tie-break 测试
+* 使用 CUDA Event 进行 kernel 级 benchmark
+* 对 TOP-4 / TOP-8 完成 block size tuning
+
+---
+
+## 项目结构
+
+```text
 topk_kernel/
-├── main.cu          # CPU reference、正确性测试、benchmark
+├── main.cu          # CPU Reference、正确性测试、benchmark、tuning
 ├── topk_kernel.cu   # CUDA kernel 与 launcher
 ├── README.md
 └── .gitignore
-编译与运行
-NVIDIA A40
+```
+
+---
+
+## 编译与运行
+
+### NVIDIA A40
+
+```bash
 nvcc -O3 -std=c++17 -arch=sm_86 main.cu topk_kernel.cu -o topk_test
 ./topk_test
-RTX 4090
+```
+
+### RTX 4090
+
+```bash
 nvcc -O3 -std=c++17 -arch=sm_89 main.cu topk_kernel.cu -o topk_test
 ./topk_test
-实现思路
-1. Fixed Small-K 模板实现
+```
 
-每个 block 处理输入矩阵的一行。
+---
 
-每个线程通过 grid-stride loop 扫描当前行的一部分数据。
-每个线程在寄存器中维护局部 Top-K。
-所有线程将局部结果写入 shared memory。
-使用 block 内树形规约，不断合并两个有序 Top-K 列表。
-thread 0 写出最终的 value 和 index。
+## 算法设计
 
-模板在编译期实例化：
+每个 CUDA block 处理输入矩阵中的一行。
 
-topk_fixed_kernel<1>
-topk_fixed_kernel<2>
-topk_fixed_kernel<4>
-topk_fixed_kernel<8>
+### Template baseline
 
-K 在编译期确定，局部数组和小循环能够被编译器展开。
+1. 每个线程通过 grid-stride loop 扫描当前行的一部分元素。
+2. 每个线程在寄存器中维护局部 Top-K。
+3. 所有线程把局部结果写入 shared memory。
+4. 使用 block 内树形规约，持续合并两组有序 Top-K。
+5. thread 0 写出最终结果。
 
-2. Warp 专用优化
+Template 版本使用动态 shared memory，主要用于提供结构清晰的 baseline。
 
-Warp 版本固定使用 256 threads/block，即每个 block 包含 8 个 warp。
+### Warp 优化版本
 
-执行流程：
+Warp 版本将大部分规约放在寄存器和 shuffle 指令中完成：
 
-每个线程在寄存器中维护局部 Top-K。
-每个 warp 使用 __shfl_down_sync 完成 warp 内规约。
-每个 warp 的 lane 0 将 Warp Top-K 写入 shared memory。
-warp 0 读取 8 组 Warp Top-K，完成最终规约。
-lane 0 写出该行最终结果。
+1. 每个线程维护局部 Top-K。
+2. 每个 warp 用 `__shfl_down_sync` 完成 warp 内规约。
+3. 每个 warp 的 lane 0 将 Warp Top-K 写入 shared memory。
+4. warp 0 读取各 warp 的局部结果，完成最终规约。
+5. lane 0 写出最终 Top-K。
 
-相比模板版，Warp 版本将大部分规约从 shared memory 转移到 shuffle 指令，减少 block-wide synchronization 和 shared-memory 读写。
+相比 Template 版本，Warp 方案显著减少 shared-memory 读写和 block-wide synchronization。
 
-以 TOP-8 为例：
+TOP-8 使用显式的两个有序列表归并：
 
-模板版：
-256 个线程写入 shared memory
-→ 7 层 block tree reduction
-→ 每层都需要 __syncthreads()
+```text
+Warp A Top-8 + Warp B Top-8
+            ↓
+      merge 后取全局 Top-8
+```
 
-Warp 版：
-每个 warp 先得到一组 Warp Top-8
-→ lane 0 写入 8 组结果
-→ warp 0 合并 8 组 Top-8
-→ 仅需要 1 次 __syncthreads()
+这样能保证 value 相同情况下 index 更小者优先。
 
-TOP-8 的 Warp 规约中，两个有序 Top-8 列表通过显式 merge 合并为新的有序 Top-8，避免原地插入带来的数据覆盖风险。
+---
 
-正确性验证
+## 生产配置
 
-已在 NVIDIA A40 上通过以下测试：
+经过 block-size tuning 后，最终配置如下：
 
-TOP-1 Template: B=4, V=1024
-TOP-1 Warp:     B=8, V=32000
+| 算子                    | threads/block |
+| --------------------- | ------------: |
+| TOP-1 Template / Warp |           256 |
+| TOP-2 Template / Warp |           256 |
+| TOP-4 Template        |           256 |
+| TOP-8 Template        |           256 |
+| TOP-4 Warp            |           512 |
+| TOP-8 Warp            |           512 |
 
-TOP-2 Template: B=4, V=1024
-TOP-2 Warp:     B=1, V=2
-TOP-2 Warp:     B=1, V=257
-TOP-2 Warp:     B=8, V=32000
-TOP-2 Tie-Break: Template / Warp
+对于 TOP-4 / TOP-8，512 threads/block 在测试的全部目标 shape 上都优于 256 threads/block。
 
-TOP-4 Template: B=1, V=4
-TOP-4 Template: B=1, V=257
-TOP-4 Warp:     B=1, V=4
-TOP-4 Warp:     B=1, V=257
-TOP-4 Warp:     B=8, V=32000
-TOP-4 Tie-Break: Template / Warp
+---
 
-TOP-8 Template: B=1, V=8
-TOP-8 Template: B=1, V=257
-TOP-8 Warp:     B=1, V=8
-TOP-8 Warp:     B=1, V=257
-TOP-8 Warp:     B=8, V=32000
-TOP-8 Tie-Break: Template / Warp
+## 正确性验证
 
-GPU 输出的 values 和 indices 均与 CPU Reference 一致。
+已覆盖：
 
-Benchmark 配置
-GPU：NVIDIA A40
-编译参数：-O3 -std=c++17 -arch=sm_86
-warm-up：10 次
-timed iterations：10,000 次
-计时方式：CUDA Events
+```text
+TOP-1 / TOP-2 / TOP-4 / TOP-8
+Template / Warp
 
-approx bandwidth 按输入和输出数据量除以 kernel 时间计算，表示有效吞吐量，不等同于实际 DRAM 带宽利用率。
+V = K
+V = 257
+B = 8, V = 32000
+Tie-break：相同 value 时选择较小 index
+```
 
-性能结果
-TOP-1 Template vs Warp
-B	V	Template (ms)	Warp (ms)	Speedup
-1	32000	0.030017	0.029426	1.020x
-8	32000	0.029935	0.029440	1.017x
-32	32000	0.029928	0.029427	1.017x
-1	50000	0.044777	0.044260	1.012x
-1	128000	0.108809	0.108263	1.005x
-TOP-2 Template vs Warp
-B	V	Template (ms)	Warp (ms)	Speedup
-1	32000	0.041158	0.036624	1.124x
-8	32000	0.041191	0.036632	1.124x
-32	32000	0.041144	0.036634	1.123x
-1	50000	0.060130	0.054442	1.104x
-1	128000	0.139610	0.131358	1.063x
-TOP-4 Template vs Warp
-B	V	Template (ms)	Warp (ms)	Speedup
-1	32000	0.081905	0.059630	1.374x
-8	32000	0.082243	0.059721	1.377x
-32	32000	0.082342	0.059686	1.380x
-1	50000	0.113808	0.087087	1.307x
-1	128000	0.241439	0.204720	1.179x
-TOP-8 Template vs Warp
-B	V	Template (ms)	Warp (ms)	Speedup
-1	32000	0.173389	0.116931	1.483x
-8	32000	0.174708	0.117693	1.484x
-32	32000	0.175505	0.118972	1.475x
-1	50000	0.239180	0.169973	1.407x
-1	128000	0.499583	0.374508	1.334x
-结果分析
+GPU 输出的 values 与 indices 均与 CPU Reference 一致。
 
-Warp 优化的收益会随 K 增大而提升：
+---
 
-TOP-1 Warp：约 1.00x ~ 1.02x
-TOP-2 Warp：约 1.06x ~ 1.12x
-TOP-4 Warp：约 1.18x ~ 1.38x
-TOP-8 Warp：约 1.33x ~ 1.48x
+## Benchmark 配置
 
-原因是 K 增大后，模板版的 shared-memory tree reduction 成本显著增加；Warp 版本通过 shuffle 完成大部分局部规约，因此节省了更多同步和 shared-memory 访问。
+* GPU：NVIDIA A40
+* 编译参数：`-O3 -std=c++17 -arch=sm_86`
+* warm-up：10 次
+* timed iterations：10,000 次
+* 计时方式：CUDA Events
 
-当 V 从 32000 增加到 128000 时，每个线程扫描的数据和局部 Top-K 维护成本占比提高，因此 Warp 规约优化的相对收益有所下降。
+`approx bandwidth` 为输入读取和输出写回除以 kernel 时间得到的有效吞吐量，不等价于真实 DRAM 带宽利用率。
 
-当前限制
-仅支持编译期固定的小 K。
-当前实现要求 K <= V。
-NaN 排序语义未单独定义。
-尚未与 CUB、PyTorch Top-K 进行端到端对比。
-未使用 Nsight Compute 对寄存器压力、occupancy、warp stall 进行完整分析。
-后续计划
-支持更大的固定 K，例如 K=16、K=32。
-尝试 register-level sorting network 或 bitonic merge。
-增加 PyTorch / CUB baseline。
-使用 Nsight Compute 分析指令、寄存器、occupancy 和访存行为。
-支持更通用的 K <= 32 small-K 接口。
+---
+
+## 最终性能结果
+
+以下数据使用最终生产配置：
+
+* Template baseline：256 threads/block
+* TOP-1 / TOP-2 Warp：256 threads/block
+* TOP-4 / TOP-8 Warp：512 threads/block
+
+### TOP-1
+
+|  B |      V | Template (ms) | Warp (ms) | Speedup |
+| -: | -----: | ------------: | --------: | ------: |
+|  1 |  32000 |      0.029906 |  0.029437 |  1.016x |
+|  8 |  32000 |      0.029921 |  0.029461 |  1.016x |
+| 32 |  32000 |      0.029922 |  0.029462 |  1.016x |
+|  1 |  50000 |      0.044764 |  0.044298 |  1.011x |
+|  1 | 128000 |      0.108792 |  0.108301 |  1.005x |
+
+### TOP-2
+
+|  B |      V | Template (ms) | Warp (ms) | Speedup |
+| -: | -----: | ------------: | --------: | ------: |
+|  1 |  32000 |      0.041151 |  0.036651 |  1.123x |
+|  8 |  32000 |      0.041175 |  0.036674 |  1.123x |
+| 32 |  32000 |      0.041144 |  0.036672 |  1.122x |
+|  1 |  50000 |      0.060127 |  0.054475 |  1.104x |
+|  1 | 128000 |      0.139604 |  0.131396 |  1.062x |
+
+### TOP-4
+
+|  B |      V | Template (ms) | Warp (ms) | Speedup |
+| -: | -----: | ------------: | --------: | ------: |
+|  1 |  32000 |      0.081906 |  0.041448 |  1.976x |
+|  8 |  32000 |      0.082238 |  0.041658 |  1.974x |
+| 32 |  32000 |      0.082389 |  0.041738 |  1.974x |
+|  1 |  50000 |      0.113823 |  0.057775 |  1.970x |
+|  1 | 128000 |      0.241448 |  0.127074 |  1.900x |
+
+### TOP-8
+
+|  B |      V | Template (ms) | Warp (ms) | Speedup |
+| -: | -----: | ------------: | --------: | ------: |
+|  1 |  32000 |      0.173395 |  0.077968 |  2.224x |
+|  8 |  32000 |      0.174720 |  0.078205 |  2.234x |
+| 32 |  32000 |      0.175565 |  0.083397 |  2.105x |
+|  1 |  50000 |      0.239174 |  0.108871 |  2.197x |
+|  1 | 128000 |      0.499598 |  0.229248 |  2.179x |
+
+---
+
+## Block Size Tuning
+
+对 TOP-4 / TOP-8 Warp 在以下 shape 上比较了 `256` 和 `512` threads/block：
+
+```text
+B = 1, V = 32000
+B = 8, V = 32000
+B = 32, V = 32000
+B = 1, V = 50000
+B = 1, V = 128000
+```
+
+结论：
+
+```text
+TOP-4 Warp：512 threads/block 比 256 快约 30% ~ 38%
+TOP-8 Warp：512 threads/block 比 256 快约 30% ~ 39%
+```
+
+原因是更大的 block 减少了每个线程需要扫描和维护的候选数量；对于 TOP-4 和 TOP-8，这部分局部维护开销较高，因此收益明显。
+
+重新进行对照调参：
+
+```bash
+# 对照组：TOP-4 / TOP-8 Warp 使用 256 threads/block
+nvcc -O3 -std=c++17 -arch=sm_86 \
+  -DTOPK_THREADS_PER_BLOCK=256 \
+  -DTOPK_TOP4_TOP8_WARP_THREADS=256 \
+  main.cu topk_kernel.cu -o topk_tune_256
+
+./topk_tune_256 --tune
+
+# 调优组：TOP-4 / TOP-8 Warp 使用 512 threads/block
+nvcc -O3 -std=c++17 -arch=sm_86 \
+  -DTOPK_THREADS_PER_BLOCK=256 \
+  -DTOPK_TOP4_TOP8_WARP_THREADS=512 \
+  main.cu topk_kernel.cu -o topk_tune_512
+
+./topk_tune_512 --tune
+```
+
+---
+
+## 当前限制
+
+* 仅支持编译期固定的小 K：`1 / 2 / 4 / 8`
+* 当前假设 `K <= V`
+* NaN 的排序语义未单独定义
+* 暂未集成 PyTorch extension
+* 暂未与 CUB / PyTorch `topk` 做端到端对比
+* 未进行 Nsight Compute 的寄存器、occupancy、warp stall 深度分析
+
+---
+
+## 后续可选方向
+
+该项目当前版本已完成。后续可作为独立优化分支继续：
+
+* 使用 Nsight Compute 分析 register pressure、occupancy、shared-memory traffic
+* 增加 CUB / PyTorch baseline
+* 实现 TOP-16 / TOP-32 的 sorting network 或 bitonic merge
+* 封装为 PyTorch CUDA extension

@@ -10,6 +10,34 @@
 #include <string>
 #include <vector>
 
+// ======================================================
+// 仅用于 --tune 输出与调参记录。
+// 实际 kernel 的 block 配置定义在 topk_kernel.cu。
+// ======================================================
+
+#ifndef TOPK_THREADS_PER_BLOCK
+#define TOPK_THREADS_PER_BLOCK 256
+#endif
+
+#ifndef TOPK_TOP4_TOP8_WARP_THREADS
+#define TOPK_TOP4_TOP8_WARP_THREADS 512
+#endif
+
+constexpr int kTuningWarpSize = 32;
+
+constexpr int kTuningTemplateThreadsPerBlock =
+    TOPK_THREADS_PER_BLOCK;
+
+constexpr int kTuningTemplateWarpsPerBlock =
+    kTuningTemplateThreadsPerBlock / kTuningWarpSize;
+
+constexpr int kTuningTop4Top8WarpThreadsPerBlock =
+    TOPK_TOP4_TOP8_WARP_THREADS;
+
+constexpr int kTuningTop4Top8WarpWarpsPerBlock =
+    kTuningTop4Top8WarpThreadsPerBlock /
+    kTuningWarpSize;
+
 void top1_launcher(
     const float* d_x,
     float* d_out_val,
@@ -92,6 +120,10 @@ using TopKLauncher = void (*)(
         }                                                                  \
     } while (0)
 
+// ======================================================
+// CPU Reference：与 GPU 端保持完全一致的比较规则。
+// ======================================================
+
 bool better_candidate_cpu(
     float lhs_val,
     int lhs_idx,
@@ -135,6 +167,11 @@ void insert_topk_cpu(
     }
 }
 
+// ======================================================
+// 构造随机输入，并人为注入前 8 个确定的大值。
+// 这样既覆盖随机数据，也能稳定验证 Top-K 排名。
+// ======================================================
+
 void fill_random_data(
     std::vector<float>& x,
     int B,
@@ -158,6 +195,7 @@ void fill_random_data(
         for (int k = 0; k < forced_count; ++k) {
             int idx = (b * 997 + k * 577 + 13) % V;
 
+            // 保证注入位置互不重复。
             bool duplicated = true;
 
             while (duplicated) {
@@ -177,6 +215,10 @@ void fill_random_data(
         }
     }
 }
+
+// ======================================================
+// CPU Top-K Reference。
+// ======================================================
 
 void cpu_topk(
     const std::vector<float>& x,
@@ -200,6 +242,10 @@ void cpu_topk(
         }
     }
 }
+
+// ======================================================
+// 比较 GPU 输出与 CPU Reference。
+// ======================================================
 
 bool check_topk_result(
     const std::vector<float>& gpu_val,
@@ -233,6 +279,10 @@ bool check_topk_result(
 
     return correct;
 }
+
+// ======================================================
+// 通用随机正确性测试。
+// ======================================================
 
 bool test_topk(
     const std::string& name,
@@ -346,6 +396,11 @@ bool test_topk(
     return correct;
 }
 
+// ======================================================
+// 显式指定输入与期望输出的测试。
+// 用于验证相同 value 下较小 index 优先的 tie-break 规则。
+// ======================================================
+
 bool run_explicit_test(
     const std::string& name,
     const std::vector<float>& h_x,
@@ -426,6 +481,10 @@ bool run_explicit_test(
     return correct;
 }
 
+// ======================================================
+// TOP-2 tie-break 测试。
+// ======================================================
+
 bool test_top2_tie_break(
     const std::string& name,
     TopKLauncher launcher
@@ -436,10 +495,12 @@ bool test_top2_tie_break(
 
     std::vector<float> h_x(B * V, -10.0f);
 
+    // Row 0：两个 900，应该选择更小的 idx 9。
     h_x[0 * V + 7] = 1000.0f;
     h_x[0 * V + 9] = 900.0f;
     h_x[0 * V + 800] = 900.0f;
 
+    // Row 1：两个 666，应该选择更小的 idx 5。
     h_x[1 * V + 3] = 777.0f;
     h_x[1 * V + 5] = 666.0f;
     h_x[1 * V + 700] = 666.0f;
@@ -465,6 +526,10 @@ bool test_top2_tie_break(
         launcher
     );
 }
+
+// ======================================================
+// TOP-4 tie-break 测试。
+// ======================================================
 
 bool test_top4_tie_break(
     const std::string& name,
@@ -510,6 +575,10 @@ bool test_top4_tie_break(
         launcher
     );
 }
+
+// ======================================================
+// TOP-8 tie-break 测试。
+// ======================================================
 
 bool test_top8_tie_break(
     const std::string& name,
@@ -567,6 +636,10 @@ bool test_top8_tie_break(
     );
 }
 
+// ======================================================
+// CUDA Event Benchmark。
+// ======================================================
+
 float benchmark_topk(
     const std::string& name,
     int K,
@@ -610,6 +683,7 @@ float benchmark_topk(
         cudaMemcpyHostToDevice
     ));
 
+    // 预热，排除首次启动、缓存预热等干扰。
     for (int i = 0; i < warmup; ++i) {
         launcher(d_x, d_out_val, d_out_idx, B, V);
     }
@@ -637,6 +711,8 @@ float benchmark_topk(
 
     const float avg_ms = total_ms / repeat;
 
+    // 有效吞吐量：输入读取 + 输出写回除以 kernel 时间。
+    // 该指标不等于真实 DRAM 带宽利用率。
     const double bytes =
         static_cast<double>(B) * V * sizeof(float) +
         static_cast<double>(B) * K * sizeof(float) +
@@ -718,7 +794,171 @@ void benchmark_top8_compare(int B, int V) {
               << "x\n\n";
 }
 
-int main() {
+// ======================================================
+// Block Size Tuning。
+// 可对 Template 与 TOP-4/TOP-8 Warp 分别指定 block size。
+// ======================================================
+
+int run_block_size_tuning() {
+    struct TuningShape {
+        int B;
+        int V;
+    };
+
+    constexpr TuningShape shapes[] = {
+        {1, 32000},
+        {8, 32000},
+        {32, 32000},
+        {1, 50000},
+        {1, 128000},
+    };
+
+    std::cout << "========================================\n";
+    std::cout << "Block Size Tuning\n";
+    std::cout << "Template threads/block: "
+              << kTuningTemplateThreadsPerBlock << "\n";
+    std::cout << "Template warps/block: "
+              << kTuningTemplateWarpsPerBlock << "\n";
+    std::cout << "TOP-4/8 Warp threads/block: "
+              << kTuningTop4Top8WarpThreadsPerBlock << "\n";
+    std::cout << "TOP-4/8 Warp warps/block: "
+              << kTuningTop4Top8WarpWarpsPerBlock << "\n";
+    std::cout << "repeat: 10000\n";
+    std::cout << "========================================\n\n";
+
+    bool all_passed = true;
+
+    // 边界：多数线程没有元素时，invalid placeholder 是否正常规约。
+    all_passed &= test_topk(
+        "TOP-4 Template Edge", 4, top4_launcher, 1, 4
+    );
+
+    all_passed &= test_topk(
+        "TOP-4 Warp Edge", 4, top4_warp_launcher, 1, 4
+    );
+
+    all_passed &= test_topk(
+        "TOP-8 Template Edge", 8, top8_launcher, 1, 8
+    );
+
+    all_passed &= test_topk(
+        "TOP-8 Warp Edge", 8, top8_warp_launcher, 1, 8
+    );
+
+    all_passed &= test_top4_tie_break(
+        "TOP-4 Warp Tuning", top4_warp_launcher
+    );
+
+    all_passed &= test_top8_tie_break(
+        "TOP-8 Warp Tuning", top8_warp_launcher
+    );
+
+    for (const auto& shape : shapes) {
+        all_passed &= test_topk(
+            "TOP-4 Template Tuning",
+            4,
+            top4_launcher,
+            shape.B,
+            shape.V
+        );
+
+        all_passed &= test_topk(
+            "TOP-4 Warp Tuning",
+            4,
+            top4_warp_launcher,
+            shape.B,
+            shape.V
+        );
+
+        all_passed &= test_topk(
+            "TOP-8 Template Tuning",
+            8,
+            top8_launcher,
+            shape.B,
+            shape.V
+        );
+
+        all_passed &= test_topk(
+            "TOP-8 Warp Tuning",
+            8,
+            top8_warp_launcher,
+            shape.B,
+            shape.V
+        );
+    }
+
+    if (!all_passed) {
+        std::cerr
+            << "Tuning correctness test failed. Benchmark skipped.\n";
+        return EXIT_FAILURE;
+    }
+
+    std::cout << "========================================\n";
+    std::cout << "Benchmark Results\n";
+    std::cout << "========================================\n\n";
+
+    for (const auto& shape : shapes) {
+        std::cout << "---------- Shape: B = "
+                  << shape.B
+                  << ", V = "
+                  << shape.V
+                  << " ----------\n\n";
+
+        const float top4_template_ms = benchmark_topk(
+            "TOP-4 Template Tuning",
+            4,
+            top4_launcher,
+            shape.B,
+            shape.V
+        );
+
+        const float top4_warp_ms = benchmark_topk(
+            "TOP-4 Warp Tuning",
+            4,
+            top4_warp_launcher,
+            shape.B,
+            shape.V
+        );
+
+        const float top8_template_ms = benchmark_topk(
+            "TOP-8 Template Tuning",
+            8,
+            top8_launcher,
+            shape.B,
+            shape.V
+        );
+
+        const float top8_warp_ms = benchmark_topk(
+            "TOP-8 Warp Tuning",
+            8,
+            top8_warp_launcher,
+            shape.B,
+            shape.V
+        );
+
+        std::cout << std::fixed << std::setprecision(6);
+        std::cout << "TUNING_RESULT"
+                  << " template_threads="
+                  << kTuningTemplateThreadsPerBlock
+                  << " warp_threads="
+                  << kTuningTop4Top8WarpThreadsPerBlock
+                  << " B=" << shape.B
+                  << " V=" << shape.V
+                  << " top4_template_ms=" << top4_template_ms
+                  << " top4_warp_ms=" << top4_warp_ms
+                  << " top4_speedup="
+                  << top4_template_ms / top4_warp_ms
+                  << " top8_template_ms=" << top8_template_ms
+                  << " top8_warp_ms=" << top8_warp_ms
+                  << " top8_speedup="
+                  << top8_template_ms / top8_warp_ms
+                  << "\n\n";
+    }
+
+    return EXIT_SUCCESS;
+}
+
+int main(int argc, char** argv) {
     CHECK_CUDA(cudaSetDevice(0));
 
     cudaDeviceProp prop;
@@ -726,6 +966,18 @@ int main() {
 
     std::cout << "CUDA TOP-K Kernel Test\n";
     std::cout << "GPU: " << prop.name << "\n\n";
+
+    // --tune 仅运行 TOP-4/TOP-8 的 block size tuning。
+    if (argc == 2 && std::string(argv[1]) == "--tune") {
+        return run_block_size_tuning();
+    }
+
+    if (argc != 1) {
+        std::cerr << "Usage:\n";
+        std::cerr << "  ./topk_test\n";
+        std::cerr << "  ./topk_test --tune\n";
+        return EXIT_FAILURE;
+    }
 
     bool all_passed = true;
 
